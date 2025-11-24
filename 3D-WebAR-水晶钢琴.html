@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>3D WebAR 水晶钢琴</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Segoe UI', sans-serif; }
+        
+        /* 视频层：确保全屏且镜像 */
+        #video-feed { 
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
+            object-fit: cover; transform: scaleX(-1); z-index: 1; 
+        }
+        
+        /* 3D 渲染层 */
+        #canvas-container { 
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
+            z-index: 2; pointer-events: none; 
+        }
+        
+        /* UI 层 */
+        #ui-layer { 
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
+            z-index: 10; display: flex; flex-direction: column; 
+            justify-content: center; align-items: center; 
+            background: rgba(0,0,0,0.85); color: white; text-align: center;
+            transition: opacity 0.5s;
+        }
+
+        h1 { 
+            font-size: 2.5rem; margin-bottom: 10px; 
+            background: -webkit-linear-gradient(#00ffff, #0077ff);
+            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+            text-shadow: 0 0 20px rgba(0, 255, 255, 0.5);
+        }
+        
+        .status { color: #aaa; margin-bottom: 30px; font-size: 0.9rem;}
+
+        button { 
+            padding: 15px 50px; font-size: 18px; color: white; 
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid cyan; border-radius: 30px; cursor: pointer;
+            backdrop-filter: blur(10px); box-shadow: 0 0 15px cyan;
+            transition: transform 0.2s;
+        }
+        button:hover { background: rgba(0, 255, 255, 0.2); }
+        button:active { transform: scale(0.95); }
+
+        #error-msg { color: #ff4444; display: none; margin-top: 20px; font-size: 14px; max-width: 80%; }
+    </style>
+    
+    <!-- 引入 Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- 引入 MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <video id="video-feed" playsinline></video>
+    <div id="canvas-container"></div>
+
+    <div id="ui-layer">
+        <h1>🎹 3D 水晶钢琴 AR</h1>
+        <p>举起你的手，用食指指尖触碰悬浮的琴键</p>
+        <p class="status" id="status-text">等待用户开始...</p>
+        <button id="start-btn">启动体验</button>
+        <div id="error-msg">
+            ⚠️ 检测到可能运行在 file:// 协议下。<br>
+            如果无法显示红球，请尝试使用 Chrome 插件 "Web Server for Chrome" 运行此文件，<br>
+            或将文件上传至 GitHub Pages。
+        </div>
+    </div>
+
+    <script>
+        // --- 变量定义 ---
+        let scene, camera, renderer;
+        let pianoGroup;
+        let keys = [];
+        let audioCtx;
+        let cursorMesh; // 你的手指红球
+        let handModelLoaded = false;
+        
+        const videoElement = document.getElementById('video-feed');
+        const startBtn = document.getElementById('start-btn');
+        const statusText = document.getElementById('status-text');
+        const uiLayer = document.getElementById('ui-layer');
+        const errorMsg = document.getElementById('error-msg');
+
+        // 如果是 file:// 协议，显示警告
+        if (window.location.protocol === 'file:') {
+            errorMsg.style.display = 'block';
+        }
+
+        // 音阶频率 (C4 - C5)
+        const NOTES = {
+            'C': 261.63, 'D': 293.66, 'E': 329.63, 'F': 349.23, 
+            'G': 392.00, 'A': 440.00, 'B': 493.88, 'C2': 523.25
+        };
+
+        // --- 1. 3D 场景构建 (Three.js) ---
+        function initThree() {
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+
+            // 关键修改：使用透视相机 (PerspectiveCamera) 来获得 3D 纵深感
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.set(0, 2, 10); // 相机位置稍微抬高
+            camera.lookAt(0, 0, 0);
+
+            renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio); // 提高清晰度
+            container.appendChild(renderer.domElement);
+
+            // 灯光系统：为了让水晶好看
+            const ambientLight = new THREE.AmbientLight(0x404040, 1);
+            scene.add(ambientLight);
+            
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1.5);
+            dirLight.position.set(5, 10, 7);
+            scene.add(dirLight);
+
+            const blueLight = new THREE.PointLight(0x0088ff, 2, 20);
+            blueLight.position.set(0, 2, 2);
+            scene.add(blueLight);
+
+            createCrystalPiano();
+            createFingerCursor();
+            
+            animate();
+        }
+
+        function createCrystalPiano() {
+            pianoGroup = new THREE.Group();
+
+            // 高级物理材质 (玻璃感)
+            const glassMaterial = new THREE.MeshPhysicalMaterial({
+                color: 0xffffff,
+                metalness: 0.1,
+                roughness: 0.1,
+                transmission: 0.6, // 透光
+                thickness: 1.5,
+                clearcoat: 1.0,
+                opacity: 0.9,
+                transparent: true
+            });
+
+            const keyWidth = 1.2;
+            const keyHeight = 0.4;
+            const keyDepth = 4.0;
+            const gap = 0.2;
+            const startX = -((8 * (keyWidth + gap)) / 2);
+
+            const noteKeys = Object.keys(NOTES);
+            
+            noteKeys.forEach((note, index) => {
+                const geometry = new THREE.BoxGeometry(keyWidth, keyHeight, keyDepth);
+                // 克隆材质以独立控制颜色
+                const material = glassMaterial.clone(); 
+                const mesh = new THREE.Mesh(geometry, material);
+                
+                const x = startX + index * (keyWidth + gap);
+                mesh.position.set(x, 0, 0);
+
+                mesh.userData = { 
+                    note: note, 
+                    originalY: 0,
+                    isPressed: false 
+                };
+
+                pianoGroup.add(mesh);
+                keys.push(mesh);
+            });
+
+            // 整体旋转一点，让它看起来像悬浮在面前的台子上
+            pianoGroup.rotation.x = 0.3; 
+            pianoGroup.position.y = -2; // 放到屏幕下半部分
+            scene.add(pianoGroup);
+        }
+
+        function createFingerCursor() {
+            // 红色光球，带一点发光
+            const geometry = new THREE.SphereGeometry(0.25, 32, 32);
+            const material = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+            cursorMesh = new THREE.Mesh(geometry, material);
+            
+            // 加个外发光圈
+            const glowGeo = new THREE.SphereGeometry(0.4, 16, 16);
+            const glowMat = new THREE.MeshBasicMaterial({ color: 0xff0000, transparent: true, opacity: 0.3 });
+            const glowMesh = new THREE.Mesh(glowGeo, glowMat);
+            cursorMesh.add(glowMesh);
+
+            cursorMesh.visible = false;
+            scene.add(cursorMesh);
+        }
+
+        // --- 2. 手势追踪 (MediaPipe) ---
+        function initHands() {
+            const hands = new Hands({locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            }});
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults(onHandResults);
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 1280,
+                height: 720
+            });
+            
+            cameraUtils.start()
+                .then(() => {
+                    statusText.innerText = "摄像头已启动，加载模型中...";
+                })
+                .catch(err => {
+                    console.error(err);
+                    statusText.innerText = "摄像头启动失败，请检查权限。";
+                });
+        }
+
+        function onHandResults(results) {
+            if (!handModelLoaded) {
+                handModelLoaded = true;
+                statusText.innerText = "模型加载完毕！请隐藏菜单。";
+                uiLayer.style.opacity = 0;
+                setTimeout(() => uiLayer.style.display = 'none', 500);
+            }
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                cursorMesh.visible = true;
+                const landmarks = results.multiHandLandmarks[0];
+                const indexTip = landmarks[8]; // 食指指尖
+
+                // --- 核心算法：2D 屏幕坐标映射回 3D 空间 ---
+                // 1. 将 MediaPipe (0~1) 坐标转换为 NDC (归一化设备坐标 -1~1)
+                // 注意：视频被镜像了，所以 X 要翻转
+                const ndcX = (1 - indexTip.x) * 2 - 1;
+                const ndcY = -(indexTip.y) * 2 + 1;
+
+                // 2. Unproject (反投影)：将屏幕上的点投射到 3D 空间的一条射线上
+                const vector = new THREE.Vector3(ndcX, ndcY, 0.5);
+                vector.unproject(camera);
+                
+                const dir = vector.sub(camera.position).normalize();
+                
+                // 3. 计算射线与“虚拟平面”的交点
+                // 我们假设手在 Z = 0 附近的平面移动 (钢琴也在 Z=0 附近)
+                // 目标 Z 深度
+                const targetZ = 0; 
+                const distance = (targetZ - camera.position.z) / dir.z;
+                const pos = camera.position.clone().add(dir.multiplyScalar(distance));
+
+                // 更新红球位置
+                cursorMesh.position.copy(pos);
+
+                checkCollision(cursorMesh.position);
+
+            } else {
+                cursorMesh.visible = false;
+                keys.forEach(releaseKey);
+            }
+        }
+
+        // --- 3. 碰撞检测 ---
+        function checkCollision(fingerPos) {
+            // 创建一个临时的包围盒用于手指
+            const fingerBox = new THREE.Box3().setFromCenterAndSize(fingerPos, new THREE.Vector3(0.3, 0.3, 0.3));
+
+            keys.forEach(key => {
+                // 获取琴键的包围盒 (世界坐标)
+                const keyBox = new THREE.Box3().setFromObject(key);
+                
+                // 稍微缩小一点琴键的判定范围，防止误触
+                keyBox.expandByScalar(-0.1); 
+
+                if (fingerBox.intersectsBox(keyBox)) {
+                    if (!key.userData.isPressed) {
+                        pressKey(key);
+                    }
+                } else {
+                    if (key.userData.isPressed) {
+                        releaseKey(key);
+                    }
+                }
+            });
+        }
+
+        // --- 4. 音频与交互反馈 ---
+        function initAudio() {
+            const AudioContext = window.AudioContext || window.webkitAudioContext;
+            audioCtx = new AudioContext();
+        }
+
+        function pressKey(mesh) {
+            mesh.userData.isPressed = true;
+            
+            // 视觉：下沉 + 变色
+            mesh.position.y = mesh.userData.originalY - 0.2; // 下沉
+            mesh.material.color.setHex(0x00ffff); // 亮青色
+            mesh.material.emissive.setHex(0x004488); // 自发光
+            
+            playTone(mesh.userData.note);
+        }
+
+        function releaseKey(mesh) {
+            mesh.userData.isPressed = false;
+            
+            // 视觉恢复
+            mesh.position.y = mesh.userData.originalY;
+            mesh.material.color.setHex(0xffffff);
+            mesh.material.emissive.setHex(0x000000);
+        }
+
+        function playTone(note) {
+            if (!audioCtx) return;
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+
+            osc.type = 'sine'; // 正弦波，声音干净
+            osc.frequency.value = NOTES[note];
+
+            gain.gain.setValueAtTime(0, audioCtx.currentTime);
+            gain.gain.linearRampToValueAtTime(0.3, audioCtx.currentTime + 0.05);
+            gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 1.0);
+
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            
+            osc.start();
+            osc.stop(audioCtx.currentTime + 1.0);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            renderer.render(scene, camera);
+        }
+
+        // --- 5. 启动 ---
+        startBtn.addEventListener('click', () => {
+            startBtn.innerText = "正在初始化...";
+            initAudio();
+            initThree();
+            initHands();
+        });
+
+        // 窗口自适应
+        window.addEventListener('resize', () => {
+            if(camera) {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            }
+        });
+
+    </script>
+</body>
+</html>
